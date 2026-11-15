@@ -5,12 +5,12 @@ services:
       # --- API & Dashboard ---
       - "--api.dashboard=true"
       - "--api.insecure=true"
-      
+
       # --- THE FIX: Pure Swarm Provider (No Docker flags) ---
       - "--providers.swarm=true"
       - "--providers.swarm.exposedbydefault=false"
       - "--providers.swarm.network=web-net"
-      
+
       # --- File Provider (SSL) ---
       - "--providers.file.filename=/etc/traefik/dynamic.yml"
       - "--providers.file.watch=true"
@@ -23,6 +23,22 @@ services:
       - "--entrypoints.web.http.redirections.entryPoint.to=websecure"
       - "--entrypoints.web.http.redirections.entryPoint.scheme=https"
       - "--entrypoints.websecure.http.tls=true"
+
+      # --- Bot protection: CrowdSec ---
+      # The access log is what CrowdSec reads to spot scanners and brute
+      # force. Default (common) format: that is what the traefik-logs parser
+      # is written against.
+      - "--accesslog=true"
+      - "--accesslog.filepath=/var/log/traefik/access.log"
+      # The bouncer plugin is fetched from plugins.traefik.io at startup. If
+      # that fetch fails, the `crowdsec` middleware does not exist and every
+      # websecure router is disabled (404) until Traefik restarts with
+      # network access. Bump the version deliberately, not with :latest.
+      - "--experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin"
+      - "--experimental.plugins.bouncer.version=v1.8.2"
+      # Every HTTPS router, existing and future, goes through the bouncer.
+      # The middleware itself is in dynamic.yml.
+      - "--entrypoints.websecure.http.middlewares=crowdsec@file"
 
       # --- Logging (Optional: Helps debug errors) ---
       - "--log.level=INFO"
@@ -40,38 +56,123 @@ services:
         published: 8080
         protocol: tcp
         mode: host
-        
+
     volumes:
       # Mount the socket
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      
+      - logs:/var/log/traefik
+
     networks:
       - web-net
-      
+      - crowdsec-net
+
     secrets:
       - liaxum_crt
       - liaxum_key
-    
+      - crowdsec_bouncer_key
+
     configs:
       - source: traefik_dynamic
         target: /etc/traefik/dynamic.yml
-      
+
     deploy:
       replicas: 1
       placement:
         constraints:
-          - node.role == manager
+          # By hostname, not just role: CrowdSec reads this task's log file
+          # out of a node-local volume, so the two must land on one node. It
+          # is also the node the public DNS and the host-mode ports point at.
+          - node.hostname == ${MANAGER_HOSTNAME:-liaxum-vps}
+
+  # Detection and decisions. Reads Traefik's access log, bans what the
+  # scenarios flag (path probing, sensitive-file scans, brute force, known CVE
+  # probes, bad user agents), and pulls the community blocklist. Traefik's
+  # bouncer polls it for the ban list; it never sits on the request path.
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.8.2
+    environment:
+      # crowdsecurity/traefik brings the parser and the HTTP scenarios.
+      # whitelist-good-actors keeps search-engine crawlers and CDNs off the
+      # ban list, so the portfolio stays indexable.
+      COLLECTIONS: "crowdsecurity/traefik crowdsecurity/http-cve crowdsecurity/whitelist-good-actors"
+    volumes:
+      - crowdsec-config:/etc/crowdsec
+      - crowdsec-data:/var/lib/crowdsec/data
+      - logs:/var/log/traefik:ro
+    configs:
+      - source: crowdsec_acquis
+        target: /etc/crowdsec/acquis.d/traefik.yaml
+    secrets:
+      # The image registers a bouncer for every /run/secrets/bouncer_key_<name>
+      # at startup, so Traefik's key never has to be pasted anywhere. It only
+      # registers a name that does not exist yet: after rotating the secret,
+      # `cscli bouncers delete traefik` and restart this service.
+      - source: crowdsec_bouncer_key
+        target: bouncer_key_traefik
+    networks:
+      # Its own network, not web-net: nothing but Traefik needs the LAPI.
+      - crowdsec-net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${MANAGER_HOSTNAME:-liaxum-vps}
+
+  # Traefik never rotates its own access log, and the volume sits on the VPS
+  # disk. Traefik opens the file O_APPEND, so truncating it in place is safe:
+  # its next write lands at the new end. CrowdSec's tailer notices the
+  # truncation and starts over from the top. Lines written between the copy
+  # and the truncate are lost, which costs at most a few milliseconds of
+  # detection.
+  logrotate:
+    image: busybox:1.37
+    command:
+      - sh
+      - -c
+      - |
+        f=/var/log/traefik/access.log
+        while sleep 3600; do
+          [ -f "$$f" ] || continue
+          [ "$$(stat -c %s "$$f")" -gt 104857600 ] || continue
+          cp "$$f" "$$f.1" && : > "$$f"
+        done
+    volumes:
+      - logs:/var/log/traefik
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${MANAGER_HOSTNAME:-liaxum-vps}
 
 networks:
   web-net:
     external: true
+  crowdsec-net:
+    driver: overlay
+
+volumes:
+  logs:
+  crowdsec-config:
+  crowdsec-data:
 
 secrets:
   liaxum_crt:
     external: true
   liaxum_key:
     external: true
+  # Created by bootstrap.sh's swarm stage; see README "Bot protection".
+  crowdsec_bouncer_key:
+    external: true
 
 configs:
+  # Docker config objects are immutable, so a changed file cannot update an
+  # existing one ("only updates to Labels are allowed"). Naming them after a
+  # hash of their content makes a change create a new object instead.
+  # bootstrap.sh sets the hashes; the defaults keep a first manual deploy
+  # working.
   traefik_dynamic:
-    external: true
+    file: ./dynamic.yml
+    name: traefik_dynamic_${TRAEFIK_DYNAMIC_HASH:-manual}
+  crowdsec_acquis:
+    file: ./crowdsec/acquis.yaml
+    name: crowdsec_acquis_${CROWDSEC_ACQUIS_HASH:-manual}

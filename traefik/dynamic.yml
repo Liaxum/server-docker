@@ -5,3 +5,32 @@ tls:
         # Secrets are ALWAYS mounted at /run/secrets/
         certFile: /run/secrets/liaxum_crt
         keyFile: /run/secrets/liaxum_key
+
+http:
+  middlewares:
+    # CrowdSec bouncer, attached to the websecure entrypoint in compose.yml so
+    # every HTTPS router gets it without a label. Defined here, not as a label
+    # on the crowdsec service: a label-defined middleware vanishes whenever
+    # that service is down, and an entrypoint pointing at a missing middleware
+    # takes every router on it down with it.
+    crowdsec:
+      plugin:
+        bouncer:
+          enabled: true
+          # Pull the ban list once a minute and answer every request from that
+          # local cache. CrowdSec is never on the request path.
+          crowdsecMode: stream
+          crowdsecLapiScheme: http
+          crowdsecLapiHost: crowdsec:8080
+          crowdsecLapiKeyFile: /run/secrets/crowdsec_bouncer_key
+          updateIntervalSeconds: 60
+          # Fail OPEN. The plugin's defaults fail closed: updateMaxFailure 0
+          # blocks ALL traffic after one missed poll, and streamStartupBlock
+          # holds every request until CrowdSec answers. Here that would make
+          # a CrowdSec restart take down headscale (the mesh's control plane),
+          # Komodo and everything else. A missed poll keeps the last ban list.
+          updateMaxFailure: -1
+          streamStartupBlock: false
+          # The mesh is never checked or banned.
+          clientTrustedIPs:
+            - 100.64.0.0/10

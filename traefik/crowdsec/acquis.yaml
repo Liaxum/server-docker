@@ -1,0 +1,8 @@
+# What CrowdSec reads. Traefik writes its access log here (traefik/compose.yml,
+# --accesslog.filepath) into the `logs` volume, which both services mount on
+# the same node. `type: traefik` routes the lines to the
+# crowdsecurity/traefik-logs parser.
+filenames:
+  - /var/log/traefik/access.log
+labels:
+  type: traefik

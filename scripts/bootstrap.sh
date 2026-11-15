@@ -805,10 +805,17 @@ stage_swarm() {
     fi
   done
 
-  if config_exists traefik_dynamic; then
-    skip "config traefik_dynamic exists"
+  # Shared by Traefik's CrowdSec bouncer and CrowdSec, which registers it at
+  # startup. Generated rather than asked: nobody ever has to type it. No
+  # trailing newline, since the plugin sends the file's bytes as the key.
+  if secret_exists crowdsec_bouncer_key; then
+    skip "secret crowdsec_bouncer_key exists"
+  elif (( DRY_RUN )); then
+    run docker secret create crowdsec_bouncer_key -
   else
-    run docker config create traefik_dynamic traefik/dynamic.yml
+    { openssl rand -hex 32 2>/dev/null || head -c32 /dev/urandom | od -An -tx1; } \
+      | tr -d ' \n' | docker secret create crowdsec_bouncer_key - >/dev/null
+    ok "secret crowdsec_bouncer_key created"
   fi
 
   ok "swarm resources ready"
@@ -825,7 +832,18 @@ deploy() {
   run docker stack deploy -c "$file" "$stack"
 }
 
-stage_traefik()     { info "traefik";     deploy traefik/compose.yml "$TRAEFIK_STACK"; }
+traefik_config_hashes() {
+  (( DRY_RUN )) && return 0
+  [[ -f traefik/dynamic.yml ]] && export TRAEFIK_DYNAMIC_HASH="$(file_hash traefik/dynamic.yml)"
+  [[ -f traefik/crowdsec/acquis.yaml ]] && export CROWDSEC_ACQUIS_HASH="$(file_hash traefik/crowdsec/acquis.yaml)"
+  return 0
+}
+
+stage_traefik() {
+  info "traefik"
+  traefik_config_hashes
+  deploy traefik/compose.yml "$TRAEFIK_STACK"
+}
 # The generated admin password, read back out of the service log. Works in any
 # invocation, so the summary can show it even when the filebrowser stage ran
 # in an earlier run.
@@ -1282,7 +1300,7 @@ stage_verify() {
   local tries=$(( ${VERIFY_WAIT:-180} / 5 ))
   while (( pending && attempt < tries )); do
     pending=0
-    for svc in "${TRAEFIK_STACK}_core" "${VPN_STACK}_core" "${VPN_STACK}_web" \
+    for svc in "${TRAEFIK_STACK}_core" "${TRAEFIK_STACK}_crowdsec" "${VPN_STACK}_core" "${VPN_STACK}_web" \
                "${FILES_STACK}_core" "${MONITOR_STACK}_db" "${MONITOR_STACK}_core" \
                "${MONITOR_STACK}_agent" "${MONITOR_STACK}_mcp"; do
       replicas="$(docker service ls --filter "name=$svc" --format '{{.Replicas}}' 2>/dev/null | head -1)" || true
@@ -1299,7 +1317,7 @@ stage_verify() {
   (( attempt )) && printf '\n' >&2
 
   local failed=0
-  for svc in "${TRAEFIK_STACK}_core" "${VPN_STACK}_core" "${VPN_STACK}_web" \
+  for svc in "${TRAEFIK_STACK}_core" "${TRAEFIK_STACK}_crowdsec" "${VPN_STACK}_core" "${VPN_STACK}_web" \
              "${FILES_STACK}_core" "${MONITOR_STACK}_db" "${MONITOR_STACK}_core" \
              "${MONITOR_STACK}_agent" "${MONITOR_STACK}_mcp"; do
     replicas="$(docker service ls --filter "name=$svc" --format '{{.Replicas}}' 2>/dev/null | head -1)" || true
@@ -1459,12 +1477,13 @@ do_uninstall() {
   done
 
   volumes=("${MONITOR_STACK}_mongo-data" "${MONITOR_STACK}_mongo-config" \
-           "${MONITOR_STACK}_keys" "${FILES_STACK}_config" nfs_data)
+           "${MONITOR_STACK}_keys" "${FILES_STACK}_config" nfs_data \
+           "${TRAEFIK_STACK}_logs" "${TRAEFIK_STACK}_crowdsec-config" "${TRAEFIK_STACK}_crowdsec-data")
 
   printf '    stacks:  %s\n' "${present[*]:-none}"
   printf '    network: web-net\n'
-  printf '    secrets: liaxum_crt liaxum_key\n'
-  printf '    configs: traefik_dynamic, and the vpn config objects\n'
+  printf '    secrets: liaxum_crt liaxum_key crowdsec_bouncer_key\n'
+  printf '    configs: traefik_dynamic, crowdsec_acquis, and the vpn config objects\n'
   printf '    local:   %s and the rendered vpn configs\n' "$ENV_FILE"
   if (( KEEP_IMAGES )); then
     printf '    images:  kept\n'
@@ -1518,10 +1537,10 @@ do_uninstall() {
   [[ -f apps/nfs/compose.yml ]] && run docker compose -f apps/nfs/compose.yml down
 
   local obj
-  for obj in liaxum_crt liaxum_key; do
+  for obj in liaxum_crt liaxum_key crowdsec_bouncer_key; do
     secret_exists "$obj" && run docker secret rm "$obj"
   done
-  for obj in $(docker config ls --format '{{.Name}}' 2>/dev/null | grep -E '^(traefik_dynamic|headscale_config_|headplane_config_)' || true); do
+  for obj in $(docker config ls --format '{{.Name}}' 2>/dev/null | grep -E '^(traefik_dynamic|crowdsec_acquis_|headscale_config_|headplane_config_)' || true); do
     run docker config rm "$obj"
   done
   net_exists web-net && run docker network rm web-net

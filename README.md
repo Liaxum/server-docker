@@ -13,7 +13,7 @@ centralized NFS persistent storage and a Traefik reverse proxy.
 
 | Path | Deployed as | Purpose |
 | --- | --- | --- |
-| `traefik/compose.yml` | stack `traefik` | TLS termination, routing |
+| `traefik/compose.yml` | stack `traefik` | TLS termination, routing, CrowdSec bot protection |
 | `apps/nfs/compose.yml` | **standalone compose** on the VPS | exports `/shared` over Tailscale |
 | `apps/filebrowser/compose.yml` | stack `files` | web UI on the shared volume |
 | `apps/monitor/compose.yml` | stack `monitor` | Komodo core, Mongo, global agents, MCP |
@@ -637,6 +637,139 @@ creates a new object rather than trying to rewrite one. Superseded objects are
 left behind; `docker config ls` shows them and unreferenced ones can be
 removed. Secrets have no such escape here, so rotating a certificate still
 means removing the secret and redeploying Traefik.
+
+## Bot protection
+
+Every HTTPS route goes through a CrowdSec bouncer. Nothing has to be added per
+service: the middleware sits on the `websecure` entrypoint, so a new stack is
+covered the moment Traefik routes it.
+
+```
+client --> traefik (bouncer: is this IP banned?) --> service
+              |  access log                ^
+              v                            | ban list, polled every 60s
+           crowdsec  -- scenarios -->  decisions  <-- community blocklist
+```
+
+- **Traefik** writes its access log to the `traefik_logs` volume and checks
+  each request against a ban list it keeps in memory.
+- **CrowdSec** reads that log, runs the HTTP scenarios (path probing,
+  sensitive-file scans such as `/.env` or `/.git/config`, brute force, known
+  CVE probes, bad user agents) and bans what they flag, usually for 4h. It
+  also pulls the community blocklist: IPs that other CrowdSec installs have
+  caught doing the same.
+- **logrotate** truncates the log once it passes 100 MB and keeps one copy.
+  Traefik never rotates it, and the volume is on the VPS disk.
+
+The mesh (`100.64.0.0/10`) is never checked. Search-engine crawlers are
+whitelisted, so the portfolio stays indexed.
+
+### What it does not do
+
+- **It is not authentication.** A scanner gets banned after it probes; the
+  first request to an open admin page still lands. Services that are public
+  and should not be (the Traefik dashboard on `:8080`, `mcp.`) need closing,
+  not watching.
+- **It does not stop polite AI scrapers.** A crawler that requests real pages
+  at a reasonable rate from many IPs looks like traffic. That needs a
+  challenge such as Anubis, applied per route, since it would break headscale
+  clients, git over HTTPS and the Komodo agents.
+- **It assumes clients connect directly.** Traefik publishes its ports in host
+  mode, so it sees real client addresses. If the DNS records are ever proxied
+  through a CDN (Cloudflare's orange cloud), every request arrives from the
+  CDN, CrowdSec bans the CDN, and the whole site goes dark. Set
+  `forwardedHeadersTrustedIPs` in `traefik/dynamic.yml` to the CDN's ranges
+  first.
+- **Non-HTTP ports** (Minecraft, Pi-hole's 53) are untouched.
+
+### Deploying
+
+The bouncer key is a swarm secret that the swarm stage generates. On an
+existing install, create it and then redeploy Traefik:
+
+```bash
+./scripts/bootstrap.sh --only swarm
+```
+
+```bash
+./scripts/bootstrap.sh --only traefik
+```
+
+`traefik_dynamic` used to be created once by hand and was never updated. It is
+now named after a hash of `traefik/dynamic.yml`, like the vpn configs, so
+editing the file and re-running the traefik stage takes effect. After the
+first redeploy, the old object is unused:
+
+```bash
+docker config rm traefik_dynamic
+```
+
+### Checking it works
+
+```bash
+CS=$(docker ps -q -f name=traefik_crowdsec)
+```
+
+The bouncer is registered and polling (`Last API pull` within the last
+minute):
+
+```bash
+docker exec "$CS" cscli bouncers list
+```
+
+The log is being read and parsed. `Lines parsed` should grow as requests come
+in. If `Lines unparsed` is all of them, the log format and the parser
+disagree:
+
+```bash
+docker exec "$CS" cscli metrics show acquisition parsers
+```
+
+An end-to-end test: ban your own address for two minutes, wait up to 60s for
+the next poll, and the site should answer 403. Do it from a connection that is
+not on the mesh, since the mesh is exempt:
+
+```bash
+docker exec "$CS" cscli decisions add --ip "$(curl -s https://ifconfig.me)" --duration 2m
+```
+
+### Unbanning
+
+```bash
+docker exec "$CS" cscli decisions list
+```
+
+```bash
+docker exec "$CS" cscli decisions delete --ip 203.0.113.7
+```
+
+To never ban an address that is not on the mesh, add it to
+`clientTrustedIPs` in `traefik/dynamic.yml` and re-run the traefik stage.
+
+### Failure modes
+
+- **CrowdSec down:** traffic flows. The bouncer keeps the last ban list and
+  lets everything else through (`updateMaxFailure: -1`). The plugin's own
+  default is to block **all** traffic after one missed poll, which would make
+  a CrowdSec restart take headscale down with it. Do not put the default back.
+- **Plugin cannot be downloaded:** Traefik fetches it from
+  `plugins.traefik.io` when it starts. If that fails, the `crowdsec`
+  middleware does not exist and **every HTTPS route returns 404**, because the
+  entrypoint references it. `docker service logs traefik_core` shows the
+  plugin failing to load. To get the site back while it is fixed, delete
+  the `--entrypoints.websecure.http.middlewares` line and redeploy.
+- **Rotated bouncer key:** the CrowdSec image registers a bouncer only under a
+  name it has not seen. It keeps the old key, Traefik's polls fail, and
+  because the bouncer fails open, protection quietly stops. Delete the old
+  registration, then restart:
+
+  ```bash
+  docker exec "$CS" cscli bouncers delete traefik
+  ```
+
+  ```bash
+  docker service update --force traefik_crowdsec
+  ```
 
 ## Pi-hole and port 53
 
