@@ -333,7 +333,9 @@ and `--only monitor` picks up where you left off.
 
 The `mesh` stage joins the node for you: it offers to install Tailscale, mints
 a headscale pre-auth key through the running `<vpn stack>_core` container, and
-runs `tailscale up`. Each step asks first, and if any of it fails
+runs `tailscale up --accept-dns=false` (the manager reaches the mesh by address,
+and letting Tailscale own the resolver breaks image pulls; an existing join with
+MagicDNS on is offered `tailscale set --accept-dns=false`). Each step asks first, and if any of it fails
 the stage prints the commands and **waits** rather than exiting — finish the
 join in another terminal, press Enter, and the run continues from there. headscale allocates addresses in order rather than
 letting you pick, so if it hands out something other than `MESH_ADDR` the stage

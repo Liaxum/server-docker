@@ -1121,7 +1121,7 @@ join_mesh() {
   # handshake, and a first join routinely takes longer than that. So give it
   # room, and treat a timeout as "not yet" rather than "failed": the backend
   # carries on after up returns.
-  host_run "sudo tailscale up --timeout 120s --login-server https://$VPN_SUBDOMAIN.$DOMAIN ${key:+--authkey $key} >/dev/null" || true
+  host_run "sudo tailscale up --timeout 120s --accept-dns=false --login-server https://$VPN_SUBDOMAIN.$DOMAIN ${key:+--authkey $key} >/dev/null" || true
 
   local i got
   printf '    waiting for an address' >&2
@@ -1181,7 +1181,7 @@ Run this on ${SSH_TARGET:-this host}, then come back:
   C=\$(docker ps -qf name=${VPN_STACK}_core)
   docker exec \$C headscale users list          # note the id of $MESH_USER
   docker exec \$C headscale preauthkeys create --user <id> --reusable --expiration 1h
-  sudo tailscale up --timeout 120s --login-server https://$VPN_SUBDOMAIN.$DOMAIN --authkey <key>
+  sudo tailscale up --timeout 120s --accept-dns=false --login-server https://$VPN_SUBDOMAIN.$DOMAIN --authkey <key>
 
 EOF
   [[ -t 0 ]] || return 1
@@ -1216,6 +1216,22 @@ align_swarm_advertise() {
   stage_vpn
 }
 
+# tailscale defaults to --accept-dns=true, which points the host's resolver at
+# its own 100.100.100.100 / fd7a:115c:a1e0::53. headscale sets
+# override_local_dns: false, so that resolver is given no upstream for public
+# names and answers SERVFAIL -- dockerd then reports "server misbehaving" and
+# every image pull fails from the nfs stage on. The manager reaches everything
+# on the mesh by address, so it has no use for MagicDNS: keep the host's own.
+ensure_mesh_dns() {
+  host_eval 'tailscale debug prefs 2>/dev/null' | grep -q '"CorpDNS": *true' || return 0
+  if may_fix "tailscale has taken over DNS on ${SSH_TARGET:-this host}, which breaks image pulls. Turn it off (tailscale set --accept-dns=false)?"; then
+    host_run 'sudo tailscale set --accept-dns=false'
+    ok "tailscale no longer manages DNS on ${SSH_TARGET:-this host}"
+  else
+    warn "tailscale still manages DNS; image pulls will fail if it cannot resolve public names"
+  fi
+}
+
 stage_mesh() {
   info "mesh address"
 
@@ -1231,6 +1247,7 @@ stage_mesh() {
 
   if mesh_addr_held; then
     ok "$MESH_ADDR is assigned to ${SSH_TARGET:-this host}"
+    ensure_mesh_dns
     align_swarm_advertise
     return
   fi
@@ -1240,6 +1257,7 @@ stage_mesh() {
   if join_mesh; then
     if [[ "$JOINED_ADDR" == "$MESH_ADDR" ]]; then
       ok "joined the mesh as $MESH_ADDR"
+      ensure_mesh_dns
       align_swarm_advertise
       return
     fi
@@ -1249,6 +1267,7 @@ stage_mesh() {
 
   if wait_for_mesh; then
     ok "$MESH_ADDR is assigned to ${SSH_TARGET:-this host}"
+    ensure_mesh_dns
     align_swarm_advertise
     return
   fi
