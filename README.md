@@ -286,6 +286,7 @@ beforehand overrides the stored value.
 | `*_STACK` | stack names: `TRAEFIK_`, `VPN_`, `FILES_`, `MONITOR_` |
 | `*_SUBDOMAIN` | subdomains: `VPN_`, `FILES_`, `MONITOR_`, `MCP_` |
 | `CRT_FILE` / `KEY_FILE` | TLS material; detected in `traefik/secret/` by content |
+| `TLS_CRT_SECRET` / `TLS_KEY_SECRET` | the docker secrets Traefik reads the certificate from; `liaxum_crt`/`liaxum_key` until `renew-cert.sh` installs a renewal |
 | `MESH_USER` | headscale user that nodes enrol under |
 | `KOMODO_ROOT_DIR` | the agent's repos and stacks; bound at the same path inside and outside the container |
 | `KOMODO_ONBOARDING_KEY` | created in Komodo once core runs; the monitor stage asks |
@@ -343,10 +344,11 @@ letting you pick, so if it hands out something other than `MESH_ADDR` the stage
 stops and tells you what to set — the NFS server binds that address and every
 client mounts it.
 
-Two things it will not do. Certificates: `liaxum_crt` and `liaxum_key` are
-created from `traefik/secret/` (override with `CRT_FILE`/`KEY_FILE`), and
-because Docker secrets are immutable, rotating one means removing the secret
-and redeploying Traefik by hand. and rotating one means removing the secret and redeploying Traefik by hand.
+Two things it will not do. Certificates: the secrets are created from
+`traefik/secret/` (override with `CRT_FILE`/`KEY_FILE`) only when they are
+missing, because Docker secrets are immutable. To install a renewed
+certificate, use `scripts/renew-cert.sh` — see [Renewing the TLS
+certificate](#renewing-the-tls-certificate).
 
 The stages are `config host swarm traefik vpn mesh nfs filebrowser monitor
 verify`.
@@ -354,6 +356,50 @@ verify`.
 `verify` waits up to `VERIFY_WAIT` seconds (180 by default) for services to
 converge before reporting anything unhealthy — pulling images on a cold host
 is the slow part, and a service still starting is not a broken one.
+
+## Renewing the TLS certificate
+
+```bash
+./scripts/renew-cert.sh new.cer new.key
+```
+
+Give it what the CA sent: the certificate as `.cer`/`.crt`/`.pem` in PEM, DER
+or PKCS#7, with or without its chain, and the key in PEM or DER — encrypted
+is fine, it asks for the passphrase and stores it decrypted, since Traefik
+cannot ask. It reads `DOMAIN`, the subdomains and `TRAEFIK_STACK` from
+`bootstrap.env`, and runs wherever docker reaches the manager, a docker
+context included.
+
+It checks everything before it changes anything, and stops on the first
+problem:
+
+- the key and the certificate are a pair, whichever certificate in the file
+  is the leaf;
+- the chain is complete — fetched from the issuer URL the certificate names
+  when it is missing, or given with `--chain`. A leaf alone works in browsers
+  and breaks tailscale, which cannot then reach headscale;
+- the chain verifies against the system trust store (`--ca-file` for a
+  private CA);
+- it covers every subdomain Traefik serves, and has not expired;
+- it does not reuse the current private key, which would keep an exposed key
+  valid for another term — it asks before going on.
+
+Then it writes the full chain and the key to `traefik/secret/` (gitignored,
+mode 600), creates **new** secrets named after their content
+(`liaxum_crt_<hash>`, `liaxum_key_<hash>`), points Traefik at them through
+`TLS_CRT_SECRET`/`TLS_KEY_SECRET` in `bootstrap.env`, and waits until Traefik
+serves the new certificate. If it does not, the previous secrets go back and
+the run fails. Sites drop for a few seconds while Traefik restarts: its ports
+are in host mode, so they cannot be handed over live.
+
+The previous pair is kept for a quick way back (the run prints the command);
+older renewals are removed. Secrets the script did not create — the original
+`liaxum_crt`/`liaxum_key` — are left alone: once the first renewal works,
+remove them yourself with `docker secret rm liaxum_crt liaxum_key`.
+
+`--dry-run` does every check and changes nothing. `--connect <address>` checks
+the served certificate at that address instead of resolving the hostname — use
+the VPS's IP if DNS is not to be trusted at that moment.
 
 ## Joining a worker node
 

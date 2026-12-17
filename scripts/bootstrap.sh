@@ -264,6 +264,10 @@ require_settings() {
   done
   export HEADPLANE_API_KEY="${HEADPLANE_API_KEY:-}"
   export HEADPLANE_COOKIE_SECRET="${HEADPLANE_COOKIE_SECRET:-}"
+  # Which docker secrets hold the certificate. The original names unless
+  # scripts/renew-cert.sh has installed a renewal under new ones.
+  export TLS_CRT_SECRET="${TLS_CRT_SECRET:-liaxum_crt}"
+  export TLS_KEY_SECRET="${TLS_KEY_SECRET:-liaxum_key}"
   # The monitor compose file refuses to deploy without these. A bootstrap.env
   # written before they existed lacks them; the config stage only asks for
   # what is missing, so it adds them without re-asking the rest.
@@ -304,6 +308,8 @@ KOMODO_MCP_API_KEY=$KOMODO_MCP_API_KEY
 KOMODO_MCP_API_SECRET=$KOMODO_MCP_API_SECRET
 CRT_FILE=$CRT_FILE
 KEY_FILE=$KEY_FILE
+TLS_CRT_SECRET=${TLS_CRT_SECRET:-liaxum_crt}
+TLS_KEY_SECRET=${TLS_KEY_SECRET:-liaxum_key}
 HEADPLANE_API_KEY=$HEADPLANE_API_KEY
 HEADPLANE_COOKIE_SECRET=$HEADPLANE_COOKIE_SECRET
 EOF
@@ -816,14 +822,15 @@ stage_swarm() {
     run docker network create --driver overlay --attachable web-net
   fi
 
-  if ! secret_exists liaxum_crt || ! secret_exists liaxum_key; then
+  local crt_secret="${TLS_CRT_SECRET:-liaxum_crt}" key_secret="${TLS_KEY_SECRET:-liaxum_key}"
+  if ! secret_exists "$crt_secret" || ! secret_exists "$key_secret"; then
     [[ -f "$CRT_FILE" && -f "$KEY_FILE" ]] && check_cert_pair
   fi
 
-  # Docker secrets are immutable: to rotate a certificate you remove the
-  # secret and redeploy Traefik, which is deliberately not automated here.
+  # Docker secrets are immutable, so this only creates missing ones. To
+  # install a renewed certificate, use scripts/renew-cert.sh.
   local pair
-  for pair in "liaxum_crt:$CRT_FILE" "liaxum_key:$KEY_FILE"; do
+  for pair in "$crt_secret:$CRT_FILE" "$key_secret:$KEY_FILE"; do
     local name="${pair%%:*}" file="${pair#*:}"
     if secret_exists "$name"; then
       skip "secret $name exists"
@@ -1107,11 +1114,8 @@ join_mesh() {
     warn "$where cannot reach https://$VPN_SUBDOMAIN.$DOMAIN/health, and tailscale uses the same trust store:"
     printf '%s\n' "${why:-(no output)}" | sed 's/^/      /' >&2
     if printf '%s' "$why" | grep -qi 'certificate\|SSL'; then
-      warn "that is a certificate problem. A leaf without its intermediates fails here even though browsers accept it -- concatenate the CA's chain and replace the secret:"
-      printf '      cat leaf.cer intermediate.cer > fullchain.pem\n' >&2
-      printf '      docker stack rm %s && sleep 5 && docker secret rm liaxum_crt\n' "$TRAEFIK_STACK" >&2
-      printf '      docker secret create liaxum_crt fullchain.pem\n' >&2
-      printf '      %s --only traefik    # then re-run --from mesh\n' "$0" >&2
+      warn "that is a certificate problem. A leaf without its intermediates fails here even though browsers accept it. Reinstall it with its chain -- the script builds the chain and swaps the secrets:"
+      printf '      scripts/renew-cert.sh <certificate> <private-key>    # then re-run --from mesh\n' >&2
     fi
     return 1
   fi
@@ -1526,7 +1530,7 @@ do_uninstall() {
 
   printf '    stacks:  %s\n' "${present[*]:-none}"
   printf '    network: web-net\n'
-  printf '    secrets: liaxum_crt liaxum_key\n'
+  printf '    secrets: %s %s, and any renewals of them\n' "${TLS_CRT_SECRET:-liaxum_crt}" "${TLS_KEY_SECRET:-liaxum_key}"
   printf '    configs: traefik_dynamic, and the vpn config objects\n'
   printf '    local:   %s and the rendered vpn configs\n' "$ENV_FILE"
   if (( KEEP_IMAGES )); then
@@ -1581,7 +1585,9 @@ do_uninstall() {
   [[ -f apps/nfs/compose.yml ]] && run docker compose -f apps/nfs/compose.yml down
 
   local obj
-  for obj in liaxum_crt liaxum_key; do
+  for obj in $( { printf '%s\n' liaxum_crt liaxum_key "${TLS_CRT_SECRET:-}" "${TLS_KEY_SECRET:-}"
+                 docker secret ls --filter label=renewed-by=renew-cert.sh --format '{{.Name}}' 2>/dev/null; } \
+               | sed '/^$/d' | sort -u); do
     secret_exists "$obj" && run docker secret rm "$obj"
   done
   for obj in $(docker config ls --format '{{.Name}}' 2>/dev/null | grep -E '^(traefik_dynamic|headscale_config_|headplane_config_)' || true); do

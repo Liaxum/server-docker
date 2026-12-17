@@ -66,11 +66,17 @@ networks:
   web-net:
     external: true
 
+# Secrets are immutable, so scripts/renew-cert.sh installs a renewed
+# certificate as new secrets and points these names at them. Inside the
+# container the files stay /run/secrets/liaxum_crt and liaxum_key -- the keys
+# below -- which is what dynamic.yml reads, so nothing else changes.
 secrets:
   liaxum_crt:
     external: true
+    name: ${TLS_CRT_SECRET:-liaxum_crt}
   liaxum_key:
     external: true
+    name: ${TLS_KEY_SECRET:-liaxum_key}
 
 configs:
   traefik_dynamic:
