@@ -60,12 +60,17 @@ services:
       # After that the file belongs to AdGuard Home and these are ignored;
       # change them in the web UI (Settings -> DNS settings).
       #
-      # Space separated. DNS-over-HTTPS to the same two providers headscale
-      # hands out in apps/vpn/config.yaml.template, so mesh clients get the
-      # same answers whichever resolver they reach -- but encrypted, so the
-      # VPS provider's network sees TLS rather than every name the mesh looks
-      # up.
-      - ADGUARD_UPSTREAMS=${ADGUARD_UPSTREAMS:-https://dns.cloudflare.com/dns-query https://dns.google/dns-query}
+      # Space separated. DNS-over-HTTPS, so the VPS provider's network sees TLS
+      # rather than every name the mesh looks up.
+      #
+      # By address, not by name. A named upstream has to be resolved first,
+      # through AdGuard Home's bootstrap servers over plain port 53 -- and on
+      # this VPS the default one (9.9.9.10) answers REFUSED. Every upstream
+      # then fails with "no addresses", every query gets SERVFAIL, and since
+      # headscale gives mesh devices no other resolver, every connected device
+      # loses DNS entirely. Cloudflare serves DoH on these addresses and its
+      # certificate covers them, so nothing here needs resolving.
+      - ADGUARD_UPSTREAMS=${ADGUARD_UPSTREAMS:-https://1.1.1.1/dns-query https://1.0.0.1/dns-query}
 
       # Space separated; addresses, CIDRs or ClientIDs. Anything else is
       # dropped without a reply. The defaults are headscale's v4 and v6

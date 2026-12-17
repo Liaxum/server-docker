@@ -29,6 +29,11 @@ dns:
   # The manager itself must not take this (tailscale --accept-dns=false, which
   # bootstrap.sh sets): its own queries would reach AdGuard Home from Docker's
   # gateway and be dropped, and it could not pull an image to recover.
+  #
+  # Nor must any swarm node (join-worker.sh sets the same flag): a worker on
+  # mesh DNS cannot pull an image whenever AdGuard Home fails, so the outage
+  # spreads to every service that lands there. Both scripts re-apply the flag
+  # on every run, since tailscale keeps whatever `up` was given at first join.
   nameservers:
     global:
       - ${MESH_ADDR}

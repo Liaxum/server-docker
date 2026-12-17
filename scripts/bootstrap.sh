@@ -1056,6 +1056,27 @@ headscale_user_id() {
   return 0
 }
 
+# The manager must neither take mesh DNS (its queries would reach AdGuard Home
+# from Docker's gateway and be dropped) nor masquerade what it forwards (mesh
+# clients would reach AdGuard Home as the gateway and be dropped too).
+# join_mesh passes both flags to `tailscale up` -- but tailscale applies them
+# only when `up` runs, so a manager that joined before they existed keeps the
+# old behaviour without a word. Read the prefs and set what differs, every run.
+ensure_mesh_prefs() {
+  local where="${SSH_TARGET:-this host}" prefs
+  prefs="$(host_eval 'tailscale debug prefs 2>/dev/null || sudo -n tailscale debug prefs 2>/dev/null')" || prefs=""
+  if [[ -z "$prefs" ]]; then
+    warn "could not read tailscale's prefs on $where; make sure of: sudo tailscale set --accept-dns=false --snat-subnet-routes=false"
+    return 0
+  fi
+  if grep -q '"CorpDNS": *false' <<<"$prefs" && grep -q '"NoSNAT": *true' <<<"$prefs"; then
+    skip "tailscale on $where ignores mesh DNS and does not masquerade"
+    return 0
+  fi
+  host_run "sudo tailscale set --accept-dns=false --snat-subnet-routes=false" \
+    && ok "tailscale on $where now ignores mesh DNS and does not masquerade"
+}
+
 mesh_addr_held() {
   host_eval "ip -4 -oneline addr show 2>/dev/null | grep -qw $MESH_ADDR"
 }
@@ -1271,6 +1292,7 @@ stage_mesh() {
 
   if mesh_addr_held; then
     ok "$MESH_ADDR is assigned to ${SSH_TARGET:-this host}"
+    ensure_mesh_prefs
     align_swarm_advertise
     return
   fi
@@ -1289,6 +1311,7 @@ stage_mesh() {
 
   if wait_for_mesh; then
     ok "$MESH_ADDR is assigned to ${SSH_TARGET:-this host}"
+    ensure_mesh_prefs
     align_swarm_advertise
     return
   fi

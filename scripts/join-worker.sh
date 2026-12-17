@@ -600,7 +600,7 @@ register_via_headplane() {
   # not on every image, so fall back to nohup.
   local detach='setsid'
   host_eval 'command -v setsid >/dev/null 2>&1' || detach='nohup'
-  host_run "sudo rm -f $log && sudo sh -c '$detach tailscale up --login-server https://$VPN_SUBDOMAIN.$DOMAIN > $log 2>&1 < /dev/null &'"
+  host_run "sudo rm -f $log && sudo sh -c '$detach tailscale up --login-server https://$VPN_SUBDOMAIN.$DOMAIN --accept-dns=false > $log 2>&1 < /dev/null &'"
 
   local i line url=""
   printf '    waiting for a registration key' >&2
@@ -656,6 +656,29 @@ wait_for_address() {
   return 1
 }
 
+# Headscale hands every device AdGuard Home on the manager as its only
+# resolver. Right for laptops and phones; wrong for a swarm node, whose daemon
+# then cannot pull an image -- the agent's included -- whenever AdGuard Home
+# or the mesh is down, which is exactly when it needs to. So workers keep
+# their own resolvers.
+#
+# tailscale applies `up` flags only when `up` runs, so a worker that joined
+# before this flag existed keeps taking mesh DNS without a word. Read the prefs
+# and set what differs, on every run, not only on first join.
+ensure_mesh_prefs() {
+  local prefs
+  prefs="$(host_eval 'tailscale debug prefs 2>/dev/null || sudo -n tailscale debug prefs 2>/dev/null')" || prefs=""
+  if [[ -z "$prefs" ]]; then
+    warn "could not read tailscale's prefs on $WHERE; make sure it ignores mesh DNS: sudo tailscale set --accept-dns=false"
+    return 0
+  fi
+  if grep -q '"CorpDNS": *false' <<<"$prefs"; then
+    skip "tailscale on $WHERE already ignores mesh DNS"
+    return 0
+  fi
+  host_run "sudo tailscale set --accept-dns=false" && ok "tailscale on $WHERE now ignores mesh DNS"
+}
+
 stage_mesh() {
   info "mesh"
 
@@ -669,6 +692,7 @@ stage_mesh() {
   if [[ -n "$existing" ]]; then
     WORKER_MESH_ADDR="$existing"
     ok "$WHERE is on the mesh as $WORKER_MESH_ADDR"
+    ensure_mesh_prefs
     return
   fi
 
@@ -683,13 +707,15 @@ stage_mesh() {
     # it waits for the backend to reach Running -- DERP setup and all -- not
     # just for the handshake, and a first join routinely takes longer, so treat
     # a timeout as "not yet": the backend carries on after up returns.
-    host_run "sudo tailscale up --timeout 120s --login-server https://$VPN_SUBDOMAIN.$DOMAIN --authkey $key >/dev/null" || true
+    host_run "sudo tailscale up --timeout 120s --login-server https://$VPN_SUBDOMAIN.$DOMAIN --accept-dns=false --authkey $key >/dev/null" || true
   else
     register_via_headplane || { blocker "could not start a registration on $WHERE"; return; }
   fi
 
   if wait_for_address; then
     ok "joined the mesh as $WORKER_MESH_ADDR"
+    # Registered through Headplane, the flag rode on a detached `up`; check it.
+    ensure_mesh_prefs
     return
   fi
 

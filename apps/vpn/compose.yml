@@ -54,6 +54,12 @@ services:
         target: /etc/headplane/config.yaml
     deploy:
       replicas: 1
+      # On the manager, like headscale. Workers resolve through the mesh, so
+      # when mesh DNS fails a worker cannot pull this image, and the task sits
+      # in Preparing indefinitely -- the manager keeps its own resolvers.
+      placement:
+        constraints:
+          - node.role == manager
       labels:
         - "traefik.enable=true"
         # Access it via a specific subdomain or path
