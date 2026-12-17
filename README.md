@@ -288,6 +288,8 @@ beforehand overrides the stored value.
 | `MESH_USER` | headscale user that nodes enrol under |
 | `KOMODO_ROOT_DIR` | the agent's repos and stacks; bound at the same path inside and outside the container |
 | `KOMODO_ONBOARDING_KEY` | created in Komodo once core runs; the monitor stage asks |
+| `KOMODO_JWT_SECRET` / `KOMODO_WEBHOOK_SECRET` | generated if you accept the default; core refuses a JWT secret under 32 bytes. An older `bootstrap.env` lacks them: `--only config` adds just these |
+| `KOMODO_MCP_API_KEY` / `KOMODO_MCP_API_SECRET` | an API key pair created in Komodo once core runs, for the MCP server; blank until then |
 | `HEADPLANE_API_KEY` | minted in headplane, so blank on a first run |
 | `HEADPLANE_COOKIE_SECRET` | generated if you accept the default |
 

@@ -214,6 +214,11 @@ file_hash() {
   fi
 }
 
+# N random bytes as hex. openssl when present, /dev/urandom otherwise.
+rand_hex() {
+  openssl rand -hex "$1" 2>/dev/null || head -c"$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
 # Substitute the settings into a *.template file. Deliberately not envsubst:
 # gettext is not installed everywhere, and the placeholder set is fixed.
 render() {
@@ -259,6 +264,15 @@ require_settings() {
   done
   export HEADPLANE_API_KEY="${HEADPLANE_API_KEY:-}"
   export HEADPLANE_COOKIE_SECRET="${HEADPLANE_COOKIE_SECRET:-}"
+  # The monitor compose file refuses to deploy without these. A bootstrap.env
+  # written before they existed lacks them; the config stage only asks for
+  # what is missing, so it adds them without re-asking the rest.
+  for v in KOMODO_JWT_SECRET KOMODO_WEBHOOK_SECRET; do
+    [[ -n "${!v:-}" ]] || die "$v is not set. Run '$0 --only config' to generate it."
+    export "$v=${!v}"
+  done
+  export KOMODO_MCP_API_KEY="${KOMODO_MCP_API_KEY:-}"
+  export KOMODO_MCP_API_SECRET="${KOMODO_MCP_API_SECRET:-}"
   # Defaulted rather than demanded: it repeats the compose file's own default,
   # so a bootstrap.env written before this setting existed still deploys.
   export KOMODO_ROOT_DIR="${KOMODO_ROOT_DIR:-/etc/komodo}"
@@ -284,6 +298,10 @@ KOMODO_ROOT_DIR=$KOMODO_ROOT_DIR
 MESH_USER=$MESH_USER
 SWARM_ADVERTISE_ADDR=$SWARM_ADVERTISE_ADDR
 KOMODO_ONBOARDING_KEY=$KOMODO_ONBOARDING_KEY
+KOMODO_JWT_SECRET=$KOMODO_JWT_SECRET
+KOMODO_WEBHOOK_SECRET=$KOMODO_WEBHOOK_SECRET
+KOMODO_MCP_API_KEY=$KOMODO_MCP_API_KEY
+KOMODO_MCP_API_SECRET=$KOMODO_MCP_API_SECRET
 CRT_FILE=$CRT_FILE
 KEY_FILE=$KEY_FILE
 HEADPLANE_API_KEY=$HEADPLANE_API_KEY
@@ -343,8 +361,19 @@ stage_config() {
   # Blank until core exists to create one; the monitor stage asks again.
   ask KOMODO_ONBOARDING_KEY "Komodo onboarding key (blank to set it later)" "" "" optional
 
+  # Core refuses to start on a JWT secret under 32 bytes. 32 random bytes as
+  # hex is 64 characters, well clear of it.
+  ask KOMODO_JWT_SECRET     "Komodo JWT secret"     "$(rand_hex 32)"
+  (( ${#KOMODO_JWT_SECRET} >= 32 )) \
+    || die "KOMODO_JWT_SECRET is ${#KOMODO_JWT_SECRET} bytes; komodo core needs at least 32 and will not start."
+  ask KOMODO_WEBHOOK_SECRET "Komodo webhook secret" "$(rand_hex 32)"
+  # An API key pair minted in the Komodo UI for the MCP server, so blank until
+  # core runs. Re-run with --reconfigure, or edit bootstrap.env, to add it.
+  ask KOMODO_MCP_API_KEY    "Komodo API key for the MCP server (blank to set it later)" "" "" optional
+  ask KOMODO_MCP_API_SECRET "Komodo API secret for the MCP server (blank to set it later)" "" hidden optional
+
   ask HEADPLANE_API_KEY       "Headplane API key (blank to fill in later)" "" "" optional
-  ask HEADPLANE_COOKIE_SECRET "Headplane cookie secret" "$(openssl rand -hex 16 2>/dev/null || head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  ask HEADPLANE_COOKIE_SECRET "Headplane cookie secret" "$(rand_hex 16)"
 
   if (( DRY_RUN )); then
     skip "would write $ENV_FILE"

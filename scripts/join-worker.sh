@@ -981,7 +981,12 @@ stack_images() {
   for f in apps/monitor/compose.yml apps/filebrowser/compose.yml traefik/compose.yml; do
     [[ -f "$f" ]] || continue
     if have docker && docker compose version >/dev/null 2>&1; then
-      docker compose -f "$f" config --images 2>/dev/null || true
+      # The monitor file refuses to interpolate without its secrets, which a
+      # worker never holds. Only image names are read here, so placeholders
+      # do; without them the whole file is silently dropped from the list.
+      KOMODO_JWT_SECRET="${KOMODO_JWT_SECRET:-unused}" \
+      KOMODO_WEBHOOK_SECRET="${KOMODO_WEBHOOK_SECRET:-unused}" \
+        docker compose -f "$f" config --images 2>/dev/null || true
     else
       sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$f" | tr -d "\"'" || true
     fi
